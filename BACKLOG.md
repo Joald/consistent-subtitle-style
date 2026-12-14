@@ -364,4 +364,10 @@
   precondycji to nie asercja o produkcie, jak przy braku playera.
   Dodatkowo null-guard w trzech evaluate native API, żeby null
   settings dał skip zamiast Fatal.
-- Dowód: sonda youtube-only (ID runu do uzupełnienia po zielonym przebiegu).
+- Dowód: sonda youtube-only 49306287656 — YouTube 18/18, 0 failed,
+  0 skipped, w tym wszystkie asercje native API (windowColor,
+  windowOpacity, textOpacity). Uwaga uczciwa: w tym przebiegu napisy
+  włączyły się przyciskiem CC od razu (bez fallbacku przez API), więc
+  ścieżka API-fallback i ścieżka skip przy braku napisów pozostają
+  nieprzetestowane na runnerze — ale null-guard i skip nie wywalą już
+  runu Fatalem, tylko dadzą skip z diagnostyką.
