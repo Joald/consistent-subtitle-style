@@ -335,3 +335,33 @@
   player zamontował się od razu, więc dismiss consent gate'a nie
   został wywołany — ta ścieżka pozostaje nieprzetestowana na runnerze,
   ale brak playera nie wywali już runu, tylko da SKIPPED z diagnostyką.
+
+## 2026-12-14 — youtube: klik CC nie włączył napisów, suite padł Fatalem na null settings
+
+- Daily run 49272689848: tylko youtube czerwony (1 failed, reszta
+  suity przerwana Fatalem), pozostałe 9 suitów zielonych, ten sam
+  commit 055279f co zielony run z 2026-12-13 — więc nie regresja kodu,
+  tylko stan playera na runnerze.
+- Signature: player zamontowany, przycisk CC istnieje, ale jeden klik
+  + fixed sleep(2000) zostawił aria-pressed=false; potem
+  `player.getSubtitlesUserSettings()` zwrócił null (brak aktywnego
+  tracka napisów) i suite crashował na `settings.windowColor`
+  (TypeError), więc sekcje windowOpacity / textOpacity / combined /
+  reset w ogóle nie poleciały.
+- Przyczyna: włączanie napisów jest racy — klik CC to no-op, dopóki
+  moduł napisów nie załaduje tracklisty; suite klikał raz, po fixed
+  sleepie, bez retry i bez sprawdzenia, czy tracklista w ogóle jest.
+  Wideo ma tracki (English + auto-generated, sprawdzone na żywo) —
+  po prostu nie były jeszcze gotowe w momencie kliknięcia.
+- Fix (tylko e2e/youtube.e2e.js, asercje produktu bez zmian): nowy
+  helper `enableCaptions()` — czeka do 15 s na niepustą tracklistę,
+  klika CC z retry i pollem aria-pressed, a gdy przycisk nie działa,
+  wybiera track przez player API (`setOption('captions','track',…)`,
+  to samo co wybór tracka z menu CC); przycisk to UI YouTube, nie
+  produkt, więc fallback przez API to ostrzeżenie w logu, nie fail.
+  Gdy napisów nie da się włączyć wcale: sekcje native API są
+  SKIPowane z diagnostyką (tracki, playerState, adShowing) — brak
+  precondycji to nie asercja o produkcie, jak przy braku playera.
+  Dodatkowo null-guard w trzech evaluate native API, żeby null
+  settings dał skip zamiast Fatal.
+- Dowód: sonda youtube-only (ID runu do uzupełnienia po zielonym przebiegu).

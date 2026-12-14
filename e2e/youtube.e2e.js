@@ -87,6 +87,121 @@ async function dismissYouTubeConsent(page) {
   }
 }
 
+/**
+ * Enable captions on the YouTube player and report how it was achieved.
+ *
+ * The native-API sections below read player.getSubtitlesUserSettings(),
+ * which returns null while no caption track is active — so captions are a
+ * precondition for those sections, not a product assertion (same contract
+ * as the no-player skip above). Enabling is racy on a loaded runner: the
+ * CC button is a no-op until the captions module has loaded the track
+ * list, so we wait for a non-empty tracklist first, retry the click, and
+ * fall back to selecting a track via the player API — the same thing
+ * picking a track from the CC menu does. The button is YouTube's UI, not
+ * the product under test, so a button that needs the API fallback is a
+ * warning in the log, not a failure. (2026-12-14: daily run failed with
+ * aria-pressed=false after one click + fixed 2 s sleep, then
+ * getSubtitlesUserSettings() returned null and the suite crashed on
+ * settings.windowColor — same commit had passed the day before.)
+ */
+async function enableCaptions(page) {
+  const state = () =>
+    page
+      .evaluate(() => {
+        const player = document.querySelector('.html5-video-player');
+        const cc = document.querySelector('.ytp-subtitles-button');
+        let tracklist = [];
+        try {
+          const tl = player?.getOption?.('captions', 'tracklist');
+          if (Array.isArray(tl)) tracklist = tl;
+        } catch {
+          tracklist = [];
+        }
+        let hasSettings = null;
+        try {
+          if (typeof player?.getSubtitlesUserSettings === 'function') {
+            hasSettings = player.getSubtitlesUserSettings() !== null;
+          }
+        } catch {
+          hasSettings = null;
+        }
+        return {
+          ariaPressed: cc?.getAttribute('aria-pressed') ?? null,
+          trackCount: tracklist.length,
+          trackLangs: tracklist.map((t) => t.languageCode).join(','),
+          hasSettings,
+          playerState: player?.getPlayerState?.() ?? null,
+          adShowing: !!player?.classList?.contains('ad-showing'),
+        };
+      })
+      .catch(() => null);
+
+  const isEnabled = (s) => s && (s.ariaPressed === 'true' || s.hasSettings === true);
+
+  // 1. Wait for the captions module to load a track list — clicking CC
+  // before any track exists is a no-op.
+  let s = await state();
+  for (let i = 0; i < 15 && s && s.trackCount === 0; i++) {
+    await sleep(1000);
+    s = await state();
+  }
+
+  // 2. Click the CC button (retry once) and poll aria-pressed.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await page
+      .evaluate(() => {
+        const cc = document.querySelector('.ytp-subtitles-button');
+        if (cc && cc.getAttribute('aria-pressed') !== 'true') cc.click();
+      })
+      .catch(() => {});
+    for (let i = 0; i < 10; i++) {
+      await sleep(1000);
+      s = await state();
+      if (isEnabled(s)) return { enabled: true, via: 'CC button', state: s };
+    }
+  }
+
+  // 3. Fall back to selecting a track via the player API.
+  const picked = await page
+    .evaluate(() => {
+      const player = document.querySelector('.html5-video-player');
+      try {
+        const tl = player?.getOption?.('captions', 'tracklist');
+        if (!Array.isArray(tl) || tl.length === 0) {
+          return { ok: false, reason: 'empty tracklist' };
+        }
+        const track = tl.find((t) => t.languageCode === 'en') || tl[0];
+        player?.setOption?.('captions', 'track', { languageCode: track.languageCode });
+        return { ok: true, lang: track.languageCode };
+      } catch (e) {
+        return { ok: false, reason: String(e) };
+      }
+    })
+    .catch((e) => ({ ok: false, reason: String(e) }));
+  if (picked.ok) {
+    for (let i = 0; i < 10; i++) {
+      await sleep(1000);
+      s = await state();
+      if (isEnabled(s)) {
+        console.log(
+          `  ⚠️  CC button did not enable captions; enabled via player API (${picked.lang})`,
+        );
+        return { enabled: true, via: 'player API', state: s };
+      }
+    }
+  }
+
+  // 4. Captions unavailable — precondition missing, not a product failure.
+  s = await state();
+  console.log('  ⚠️  Could not enable captions on YouTube.');
+  console.log(`    Tracks: ${s?.trackCount ?? '?'} (${s?.trackLangs ?? ''})`);
+  console.log(
+    `    aria-pressed=${s?.ariaPressed ?? '?'} playerState=${s?.playerState ?? '?'} adShowing=${s?.adShowing ?? '?'}`,
+  );
+  if (!picked.ok) console.log(`    API fallback: ${picked.reason}`);
+  return { enabled: false, via: null, state: s };
+}
+
 async function run() {
   console.log('Launching Chrome with extension…');
   const browser = await launchBrowser({ freshProfile: true });
@@ -204,18 +319,14 @@ async function run() {
     assert(playerState.hasVideo, 'Video element exists');
     assert(playerState.hasCCButton, 'CC/subtitles button exists');
 
-    // Try to enable captions
-    await page.evaluate(() => {
-      const cc = document.querySelector('.ytp-subtitles-button');
-      if (cc && cc.getAttribute('aria-pressed') !== 'true') cc.click();
-    });
-    await sleep(2000);
-
-    const ccState = await page.evaluate(() => {
-      const cc = document.querySelector('.ytp-subtitles-button');
-      return cc?.getAttribute('aria-pressed');
-    });
-    assert(ccState === 'true', 'Captions enabled via CC button', `aria-pressed=${ccState}`);
+    // Enable captions — precondition for the native-API sections below
+    // (getSubtitlesUserSettings() is null with no active track).
+    const captions = await enableCaptions(page);
+    if (captions.enabled) {
+      assert(true, 'Captions enabled', `via ${captions.via}`);
+    } else {
+      skip('Captions enabled', 'no caption track could be enabled — see diagnostics above');
+    }
 
     // ── Live update: storage change triggers applyStyles ─────────────────
     console.log('\n🎨  Live update — fontColor → yellow');
@@ -278,66 +389,81 @@ async function run() {
     );
 
     // ── Native API: windowColor ─────────────────────────────────────────
-    console.log('\n🪟  Native API — windowColor → green');
-    await setStorage(browser, extId, { windowColor: 'green' });
-    await sleep(3000);
-
-    const windowColorResult = await page.evaluate(() => {
-      const player = document.querySelector('.html5-video-player');
-      if (!player || typeof player.getSubtitlesUserSettings !== 'function') return { error: 'no player API' };
-      const settings = player.getSubtitlesUserSettings();
-      return { windowColor: settings.windowColor };
-    });
-    if (windowColorResult.error) {
-      skip('windowColor applied via native API', windowColorResult.error);
+    // Needs an active caption track: getSubtitlesUserSettings() is null
+    // without one, so these sections are skipped (not failed) when
+    // captions could not be enabled above.
+    if (!captions.enabled) {
+      skip('windowColor applied via native API', 'captions not enabled');
+      skip('windowOpacity applied via native API', 'captions not enabled');
+      skip('textOpacity applied via native API', 'captions not enabled');
     } else {
-      assert(
-        windowColorResult.windowColor === '#0f0',
-        'windowColor applied via native API',
-        `windowColor=${windowColorResult.windowColor} (expected #0f0)`,
-      );
-    }
+      console.log('\n🪟  Native API — windowColor → green');
+      await setStorage(browser, extId, { windowColor: 'green' });
+      await sleep(3000);
 
-    // ── Native API: windowOpacity ────────────────────────────────────────
-    console.log('\n🔲  Native API — windowOpacity → 50%');
-    await setStorage(browser, extId, { windowOpacity: '50' });
-    await sleep(3000);
+      const windowColorResult = await page.evaluate(() => {
+        const player = document.querySelector('.html5-video-player');
+        if (!player || typeof player.getSubtitlesUserSettings !== 'function')
+          return { error: 'no player API' };
+        const settings = player.getSubtitlesUserSettings();
+        if (!settings) return { error: 'no subtitle settings (null — no active caption track)' };
+        return { windowColor: settings.windowColor };
+      });
+      if (windowColorResult.error) {
+        skip('windowColor applied via native API', windowColorResult.error);
+      } else {
+        assert(
+          windowColorResult.windowColor === '#0f0',
+          'windowColor applied via native API',
+          `windowColor=${windowColorResult.windowColor} (expected #0f0)`,
+        );
+      }
 
-    const windowOpacityResult = await page.evaluate(() => {
-      const player = document.querySelector('.html5-video-player');
-      if (!player || typeof player.getSubtitlesUserSettings !== 'function') return { error: 'no player API' };
-      const settings = player.getSubtitlesUserSettings();
-      return { windowOpacity: settings.windowOpacity };
-    });
-    if (windowOpacityResult.error) {
-      skip('windowOpacity applied via native API', windowOpacityResult.error);
-    } else {
-      assert(
-        windowOpacityResult.windowOpacity === 0.5,
-        'windowOpacity applied via native API',
-        `windowOpacity=${windowOpacityResult.windowOpacity} (expected 0.5)`,
-      );
-    }
+      // ── Native API: windowOpacity ────────────────────────────────────────
+      console.log('\n🔲  Native API — windowOpacity → 50%');
+      await setStorage(browser, extId, { windowOpacity: '50' });
+      await sleep(3000);
 
-    // ── Native API: textOpacity ──────────────────────────────────────────
-    console.log('\n💬  Native API — textOpacity (fontOpacity) → 75%');
-    await setStorage(browser, extId, { fontOpacity: '75' });
-    await sleep(3000);
+      const windowOpacityResult = await page.evaluate(() => {
+        const player = document.querySelector('.html5-video-player');
+        if (!player || typeof player.getSubtitlesUserSettings !== 'function')
+          return { error: 'no player API' };
+        const settings = player.getSubtitlesUserSettings();
+        if (!settings) return { error: 'no subtitle settings (null — no active caption track)' };
+        return { windowOpacity: settings.windowOpacity };
+      });
+      if (windowOpacityResult.error) {
+        skip('windowOpacity applied via native API', windowOpacityResult.error);
+      } else {
+        assert(
+          windowOpacityResult.windowOpacity === 0.5,
+          'windowOpacity applied via native API',
+          `windowOpacity=${windowOpacityResult.windowOpacity} (expected 0.5)`,
+        );
+      }
 
-    const textOpacityResult = await page.evaluate(() => {
-      const player = document.querySelector('.html5-video-player');
-      if (!player || typeof player.getSubtitlesUserSettings !== 'function') return { error: 'no player API' };
-      const settings = player.getSubtitlesUserSettings();
-      return { textOpacity: settings.textOpacity };
-    });
-    if (textOpacityResult.error) {
-      skip('textOpacity applied via native API', textOpacityResult.error);
-    } else {
-      assert(
-        textOpacityResult.textOpacity === 0.75,
-        'textOpacity applied via native API',
-        `textOpacity=${textOpacityResult.textOpacity} (expected 0.75)`,
-      );
+      // ── Native API: textOpacity ──────────────────────────────────────────
+      console.log('\n💬  Native API — textOpacity (fontOpacity) → 75%');
+      await setStorage(browser, extId, { fontOpacity: '75' });
+      await sleep(3000);
+
+      const textOpacityResult = await page.evaluate(() => {
+        const player = document.querySelector('.html5-video-player');
+        if (!player || typeof player.getSubtitlesUserSettings !== 'function')
+          return { error: 'no player API' };
+        const settings = player.getSubtitlesUserSettings();
+        if (!settings) return { error: 'no subtitle settings (null — no active caption track)' };
+        return { textOpacity: settings.textOpacity };
+      });
+      if (textOpacityResult.error) {
+        skip('textOpacity applied via native API', textOpacityResult.error);
+      } else {
+        assert(
+          textOpacityResult.textOpacity === 0.75,
+          'textOpacity applied via native API',
+          `textOpacity=${textOpacityResult.textOpacity} (expected 0.75)`,
+        );
+      }
     }
 
     // ── Live update: combined ────────────────────────────────────────────
