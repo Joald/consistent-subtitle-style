@@ -204,6 +204,26 @@ function syncLocalStorageForVimeo(values: Record<string, string | null>): void {
         }
       };
 
+      // Remove a nested `a.b.c` leaf without creating parent objects.
+      // Returns true when a leaf was actually deleted.
+      const deleteDeep = (obj: Record<string, unknown>, path: string): boolean => {
+        const parts = path.split('.');
+        let cur = obj;
+        for (let i = 0; i < parts.length - 1; i++) {
+          const part = parts[i];
+          if (part === undefined) return false;
+          const next = cur[part];
+          if (!isRecord(next)) return false;
+          cur = next;
+        }
+        const lastPart = parts[parts.length - 1];
+        if (lastPart !== undefined && lastPart in cur) {
+          Reflect.deleteProperty(cur, lastPart);
+          return true;
+        }
+        return false;
+      };
+
       for (const [k, v] of Object.entries(values)) {
         const val = v ?? undefined;
         const snakeKey = k.replace(/([A-Z])/g, '_$1').toLowerCase();
@@ -225,6 +245,21 @@ function syncLocalStorageForVimeo(values: Record<string, string | null>): void {
         for (const variant of paths) {
           // Use snake_case value for Vimeo-native paths, original for others
           const writeVal = variant.startsWith('captionStyle.') ? snakeVal : val;
+          if (writeVal === undefined) {
+            // Null value = the setting is 'auto': purge the mirrored entry
+            // so the player can't resurrect a stale value after a reload.
+            // (2026-12-16: a stale fontOpacity '50' survived resetStorage +
+            // reload and came back as rgba(…, 0.5) under a per-site override
+            // whose fontOpacity was 'auto'.)
+            if (variant in existing) {
+              Reflect.deleteProperty(existing, variant);
+              modified = true;
+            }
+            if (variant.includes('.') && deleteDeep(existing, variant)) {
+              modified = true;
+            }
+            continue;
+          }
           // Flat write
           if (existing[variant] !== writeVal) {
             existing[variant] = writeVal;
@@ -257,6 +292,28 @@ function syncLocalStorageForVimeo(values: Record<string, string | null>): void {
       /* ignore */
     }
   }
+}
+
+/**
+ * Map the full effective settings to the VJS values the player understands,
+ * with `null` for settings at 'auto' (meaning: purge the mirrored value).
+ * Mirrors the per-setting mapping in `nativeSettings` exactly: font/window
+ * colors are hex, background color is the plain name.
+ */
+function toVjsValues(settings: StorageSettings): Record<string, string | null> {
+  const mapOrNull = (value: string, map: Record<string, string>): string | null =>
+    value === 'auto' ? null : (map[value] ?? null);
+  return {
+    color: mapOrNull(settings.fontColor, COLOR_HEX_MAP),
+    fontOpacity: mapOrNull(settings.fontOpacity, OPACITY_MAP),
+    bgColor: settings.backgroundColor === 'auto' ? null : settings.backgroundColor,
+    bgOpacity: mapOrNull(settings.backgroundOpacity, OPACITY_MAP),
+    windowColor: mapOrNull(settings.windowColor, COLOR_HEX_MAP),
+    windowOpacity: mapOrNull(settings.windowOpacity, OPACITY_MAP),
+    edgeStyle: mapOrNull(settings.characterEdgeStyle, EDGE_STYLE_MAP),
+    fontFamily: mapOrNull(settings.fontFamily, FONT_FAMILY_MAP),
+    fontSize: mapOrNull(settings.fontSize, FONT_SIZE_MAP),
+  };
 }
 
 function getVimeoPlayer(): VimeoPlayer | null {
@@ -995,5 +1052,16 @@ export const dropout: PlatformConfig = {
         return applyVjsSetting({ fontSize });
       },
     },
+  },
+
+  /**
+   * Mirror the full effective settings into the player's localStorage keys,
+   * purging entries for settings at 'auto'. The player reads
+   * `vimeo-ott-player-settings` on mount and applies the persisted color
+   * AND opacity, so a stale opacity left behind by an earlier session
+   * resurfaces after a reload even when the effective setting is 'auto'.
+   */
+  syncSettings(settings: StorageSettings): void {
+    syncLocalStorageForVimeo(toVjsValues(settings));
   },
 };
