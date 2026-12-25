@@ -170,124 +170,285 @@ function findAllReactRoots(root: Document | ShadowRoot, roots: HTMLElement[] = [
 }
 
 // ── Helper: Sync to LocalStorage ───────────────────────────────────────────
+//
+// The VHX player reads `vimeo-ott-player-settings` on mount and applies the
+// persisted caption style itself, so the extension mirrors its effective
+// settings into the player's localStorage keys; otherwise the player's own
+// persisted values win over the extension's live apply after a reload.
+//
+// 'auto' means "player, do it your way" (Jacek, 2026-12-25): values the
+// player/user saved in the player's own menu must survive untouched. The
+// extension may only withdraw values it mirrored itself. To tell them
+// apart it keeps provenance in `css-styl-mirror-state` (origin
+// localStorage, survives reloads): per setting, the value it last
+// mirrored and a snapshot of the slots that value overwrote. Returning
+// to 'auto' restores the snapshot — but only while the player's
+// canonical slot still holds our mirrored value. If the user changed it
+// in the player menu meanwhile, hands off: that value is theirs now.
+
+const PLAYER_LS_KEYS = [
+  'vimeo-ott-player-settings',
+  'vimeo-video-settings',
+  'vimeo-player-settings',
+  'vimeo.player.settings',
+] as const;
+
+const MIRROR_STATE_KEY = 'css-styl-mirror-state';
+
+interface MirrorEntry {
+  /** VJS value the extension last mirrored for this setting. */
+  mirrored: string;
+  /** lsk -> slotId (`flat:<variant>` / `deep:<variant>`) -> overwritten value. */
+  previous: Record<string, Record<string, unknown>>;
+}
+
+type MirrorState = Record<string, MirrorEntry>;
+
+function loadMirrorState(): MirrorState {
+  try {
+    const raw = localStorage.getItem(MIRROR_STATE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (!isRecord(parsed)) return {};
+    const state: MirrorState = {};
+    for (const [k, entry] of Object.entries(parsed)) {
+      if (isRecord(entry) && typeof entry['mirrored'] === 'string' && isRecord(entry['previous'])) {
+        state[k] = {
+          mirrored: entry['mirrored'],
+          previous: entry['previous'] as Record<string, Record<string, unknown>>,
+        };
+      }
+    }
+    return state;
+  } catch {
+    return {};
+  }
+}
+
+function saveMirrorState(state: MirrorState): void {
+  try {
+    if (Object.keys(state).length === 0) localStorage.removeItem(MIRROR_STATE_KEY);
+    else localStorage.setItem(MIRROR_STATE_KEY, JSON.stringify(state));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** All storage path variants a mirrored setting is written to. */
+function settingVariants(k: string): string[] {
+  const snakeKey = k.replace(/([A-Z])/g, '_$1').toLowerCase();
+  return [
+    k,
+    snakeKey,
+    `captionStyle.${k}`,
+    `captionStyle.${snakeKey}`,
+    `caption_style.${k}`,
+    `caption_style.${snakeKey}`,
+  ];
+}
+
+/** Vimeo stores values in snake_case too (e.g. "monospace_serif"). */
+function snakeValue(v: string): string {
+  return v.replace(/([A-Z])/g, '_$1').toLowerCase();
+}
+
+function getDeep(obj: Record<string, unknown>, path: string): unknown {
+  let cur: unknown = obj;
+  for (const part of path.split('.')) {
+    if (!isRecord(cur)) return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+/** Set a nested `a.b.c` leaf, creating parents. Returns true if changed. */
+function setDeep(obj: Record<string, unknown>, path: string, val: unknown): boolean {
+  const parts = path.split('.');
+  let cur = obj;
+  let changed = false;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const part = parts[i];
+    if (part === undefined) continue;
+    if (!isRecord(cur[part])) {
+      cur[part] = {};
+      changed = true;
+    }
+    cur = cur[part] as Record<string, unknown>;
+  }
+  const lastPart = parts[parts.length - 1];
+  if (lastPart !== undefined && cur[lastPart] !== val) {
+    cur[lastPart] = val;
+    changed = true;
+  }
+  return changed;
+}
+
+/** Remove a nested `a.b.c` leaf without creating parents. */
+function deleteDeep(obj: Record<string, unknown>, path: string): boolean {
+  const parts = path.split('.');
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const part = parts[i];
+    if (part === undefined) return false;
+    const next = cur[part];
+    if (!isRecord(next)) return false;
+    cur = next;
+  }
+  const lastPart = parts[parts.length - 1];
+  if (lastPart !== undefined && lastPart in cur) {
+    Reflect.deleteProperty(cur, lastPart);
+    return true;
+  }
+  return false;
+}
+
+/** Capture the slots a mirror write is about to overwrite. */
+function snapshotSlots(existing: Record<string, unknown>, k: string): Record<string, unknown> {
+  const slots: Record<string, unknown> = {};
+  for (const variant of settingVariants(k)) {
+    if (variant in existing) slots[`flat:${variant}`] = existing[variant];
+    if (variant.includes('.')) {
+      const deep = getDeep(existing, variant);
+      if (deep !== undefined) slots[`deep:${variant}`] = deep;
+    }
+  }
+  return slots;
+}
+
+/** Delete every slot for a setting. Returns true if anything changed. */
+function clearSlots(existing: Record<string, unknown>, k: string): boolean {
+  let changed = false;
+  for (const variant of settingVariants(k)) {
+    if (variant in existing) {
+      Reflect.deleteProperty(existing, variant);
+      changed = true;
+    }
+    if (variant.includes('.') && deleteDeep(existing, variant)) changed = true;
+  }
+  return changed;
+}
+
+/** Undo a mirror write: clear our slots, restore the snapshot verbatim. */
+function restoreSlots(
+  existing: Record<string, unknown>,
+  k: string,
+  slots: Record<string, unknown>,
+): boolean {
+  let changed = clearSlots(existing, k);
+  for (const [slotId, value] of Object.entries(slots)) {
+    const sep = slotId.indexOf(':');
+    const kind = slotId.slice(0, sep);
+    const variant = slotId.slice(sep + 1);
+    if (kind === 'flat') {
+      if (existing[variant] !== value) {
+        existing[variant] = value;
+        changed = true;
+      }
+    } else if (setDeep(existing, variant, value)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** Write a mirrored value to every path variant. Returns true if changed. */
+function writeMirrored(existing: Record<string, unknown>, k: string, val: string): boolean {
+  let changed = false;
+  const snakeVal = snakeValue(val);
+  for (const variant of settingVariants(k)) {
+    // Vimeo-native format: captionStyle.{camelKey} = snake_value
+    const writeVal = variant.startsWith('captionStyle.') ? snakeVal : val;
+    if (existing[variant] !== writeVal) {
+      existing[variant] = writeVal;
+      changed = true;
+    }
+    if (variant.includes('.') && setDeep(existing, variant, writeVal)) changed = true;
+  }
+  return changed;
+}
 
 function syncLocalStorageForVimeo(values: Record<string, string | null>): void {
-  const keys = [
-    'vimeo-ott-player-settings',
-    'vimeo-video-settings',
-    'vimeo-player-settings',
-    'vimeo.player.settings',
-  ];
-
-  for (const lsk of keys) {
+  // Parse all player keys up front; write back only the modified ones.
+  const parsed = new Map<string, Record<string, unknown>>();
+  for (const lsk of PLAYER_LS_KEYS) {
     try {
       const raw = localStorage.getItem(lsk);
-      const existing = JSON.parse(raw ?? '{}') as Record<string, unknown>;
-      let modified = false;
+      const obj: unknown = raw ? JSON.parse(raw) : {};
+      parsed.set(lsk, isRecord(obj) ? (obj as Record<string, unknown>) : {});
+    } catch {
+      parsed.set(lsk, {});
+    }
+  }
+  const modifiedKeys = new Set<string>();
+  const state = loadMirrorState();
+  let stateChanged = false;
 
-      const setDeep = (obj: Record<string, unknown>, path: string, val: unknown): void => {
-        const parts = path.split('.');
-        let cur = obj;
-        for (let i = 0; i < parts.length - 1; i++) {
-          const part = parts[i];
-          if (part === undefined) continue;
-          if (!cur[part] || typeof cur[part] !== 'object') {
-            cur[part] = {};
-            modified = true;
-          }
-          cur = cur[part] as Record<string, unknown>;
+  for (const [k, v] of Object.entries(values)) {
+    if (v !== null) {
+      // Extension has an opinion: mirror it. The first overwrite snapshots
+      // whatever the player had, so returning to 'auto' can restore it.
+      const entry = state[k];
+      if (!entry) {
+        const previous: MirrorEntry['previous'] = {};
+        for (const lsk of PLAYER_LS_KEYS) {
+          const obj = parsed.get(lsk);
+          if (!obj) continue;
+          const slots = snapshotSlots(obj, k);
+          if (Object.keys(slots).length > 0) previous[lsk] = slots;
         }
-        const lastPart = parts[parts.length - 1];
-        if (lastPart !== undefined && cur[lastPart] !== val) {
-          cur[lastPart] = val;
-          modified = true;
-        }
-      };
-
-      // Remove a nested `a.b.c` leaf without creating parent objects.
-      // Returns true when a leaf was actually deleted.
-      const deleteDeep = (obj: Record<string, unknown>, path: string): boolean => {
-        const parts = path.split('.');
-        let cur = obj;
-        for (let i = 0; i < parts.length - 1; i++) {
-          const part = parts[i];
-          if (part === undefined) return false;
-          const next = cur[part];
-          if (!isRecord(next)) return false;
-          cur = next;
-        }
-        const lastPart = parts[parts.length - 1];
-        if (lastPart !== undefined && lastPart in cur) {
-          Reflect.deleteProperty(cur, lastPart);
-          return true;
-        }
-        return false;
-      };
-
-      for (const [k, v] of Object.entries(values)) {
-        const val = v ?? undefined;
-        const snakeKey = k.replace(/([A-Z])/g, '_$1').toLowerCase();
-        // Vimeo stores values in snake_case too (e.g. "monospace_serif", not "monospaceSerif")
-        const snakeVal =
-          typeof val === 'string' ? val.replace(/([A-Z])/g, '_$1').toLowerCase() : val;
-
-        // Write to both flat and nested locations to be safe
-        // Use the Vimeo-native format: captionStyle.{camelKey} = snake_value
-        const paths = [
-          k,
-          snakeKey,
-          `captionStyle.${k}`,
-          `captionStyle.${snakeKey}`,
-          `caption_style.${k}`,
-          `caption_style.${snakeKey}`,
-        ];
-
-        for (const variant of paths) {
-          // Use snake_case value for Vimeo-native paths, original for others
-          const writeVal = variant.startsWith('captionStyle.') ? snakeVal : val;
-          if (writeVal === undefined) {
-            // Null value = the setting is 'auto': purge the mirrored entry
-            // so the player can't resurrect a stale value after a reload.
-            // (2026-12-16: a stale fontOpacity '50' survived resetStorage +
-            // reload and came back as rgba(…, 0.5) under a per-site override
-            // whose fontOpacity was 'auto'.)
-            if (variant in existing) {
-              Reflect.deleteProperty(existing, variant);
-              modified = true;
-            }
-            if (variant.includes('.') && deleteDeep(existing, variant)) {
-              modified = true;
-            }
-            continue;
-          }
-          // Flat write
-          if (existing[variant] !== writeVal) {
-            existing[variant] = writeVal;
-            modified = true;
-          }
-          // Deep write
-          if (variant.includes('.')) {
-            setDeep(existing, variant, writeVal);
-          }
+        state[k] = { mirrored: v, previous };
+        stateChanged = true;
+      } else if (entry.mirrored !== v) {
+        entry.mirrored = v;
+        stateChanged = true;
+      }
+      for (const lsk of PLAYER_LS_KEYS) {
+        const obj = parsed.get(lsk);
+        if (obj && writeMirrored(obj, k, v)) modifiedKeys.add(lsk);
+      }
+    } else {
+      // 'auto': hands off, except withdrawing our own mirror. The
+      // canonical slot decides whose value is live: still ours → restore
+      // the player's previous slots; changed or gone → the player/user
+      // owns it now, leave it exactly as found.
+      const entry = state[k];
+      if (!entry) continue;
+      const ott = parsed.get('vimeo-ott-player-settings');
+      const canonical = ott
+        ? (getDeep(ott, `captionStyle.${k}`) ?? ott[`captionStyle.${k}`])
+        : undefined;
+      if (
+        (typeof canonical === 'string' || typeof canonical === 'number') &&
+        String(canonical) === snakeValue(entry.mirrored)
+      ) {
+        for (const lsk of PLAYER_LS_KEYS) {
+          const obj = parsed.get(lsk);
+          if (obj && restoreSlots(obj, k, entry.previous[lsk] ?? {})) modifiedKeys.add(lsk);
         }
       }
+      Reflect.deleteProperty(state, k);
+      stateChanged = true;
+    }
+  }
 
-      if (modified) {
-        existing['updated_at'] = new Date().toISOString();
-        const newValue = JSON.stringify(existing);
-        localStorage.setItem(lsk, newValue);
+  if (stateChanged) saveMirrorState(state);
 
-        // Manually dispatch a StorageEvent
-        const event = new StorageEvent('storage', {
+  for (const lsk of modifiedKeys) {
+    try {
+      const existing = parsed.get(lsk);
+      if (!existing) continue;
+      existing['updated_at'] = new Date().toISOString();
+      const newValue = JSON.stringify(existing);
+      localStorage.setItem(lsk, newValue);
+      // Manually dispatch a StorageEvent so the player notices live.
+      window.dispatchEvent(
+        new StorageEvent('storage', {
           key: lsk,
-          newValue: newValue,
+          newValue,
           storageArea: localStorage,
           url: window.location.href,
-        });
-        window.dispatchEvent(event);
-
-        console.log(`[CSS-STYL] Sync: Updated localStorage key [${lsk}] and fired StorageEvent`);
-      }
+        }),
+      );
+      console.log(`[CSS-STYL] Sync: Updated localStorage key [${lsk}] and fired StorageEvent`);
     } catch {
       /* ignore */
     }
@@ -296,7 +457,8 @@ function syncLocalStorageForVimeo(values: Record<string, string | null>): void {
 
 /**
  * Map the full effective settings to the VJS values the player understands,
- * with `null` for settings at 'auto' (meaning: purge the mirrored value).
+ * with `null` for settings at 'auto' (meaning: hands off — withdraw only
+ * our own mirrored value, leave the player's own saved values alone).
  * Mirrors the per-setting mapping in `nativeSettings` exactly: font/window
  * colors are hex, background color is the plain name.
  */
@@ -1055,11 +1217,13 @@ export const dropout: PlatformConfig = {
   },
 
   /**
-   * Mirror the full effective settings into the player's localStorage keys,
-   * purging entries for settings at 'auto'. The player reads
-   * `vimeo-ott-player-settings` on mount and applies the persisted color
-   * AND opacity, so a stale opacity left behind by an earlier session
-   * resurfaces after a reload even when the effective setting is 'auto'.
+   * Mirror the full effective settings into the player's localStorage keys.
+   * The player reads `vimeo-ott-player-settings` on mount and applies the
+   * persisted color AND opacity, so without mirroring its own persisted
+   * values would override the extension after a reload. Settings at
+   * 'auto' are hands-off: only the extension's own mirrored value is
+   * withdrawn (restoring what the player had before), never a value the
+   * player/user saved in the player's menu.
    */
   syncSettings(settings: StorageSettings): void {
     syncLocalStorageForVimeo(toVjsValues(settings));

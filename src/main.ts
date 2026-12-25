@@ -201,9 +201,10 @@ class SubtitleStylerApp {
     }
 
     // Mirror the full effective settings into any platform-owned persistence
-    // channel (e.g. Dropout's VHX localStorage keys), including purging
-    // entries for settings at 'auto' so a stale value can't resurface after
-    // a reload. Runs on init and on every settings change.
+    // channel (e.g. Dropout's VHX localStorage keys). Settings at 'auto'
+    // are hands-off there: the platform withdraws only its own mirrored
+    // values, never ones the player/user saved. Runs on init and on every
+    // settings change.
     this.platformConfig.syncSettings?.(this.currentSettings);
 
     // Special handling for fontSize on CSS-only platforms:
