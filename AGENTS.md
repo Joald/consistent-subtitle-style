@@ -35,6 +35,13 @@ dist/                # Build output (load this folder in Chrome)
 - **Type Safety**: Full TypeScript with strict interfaces
 - **Persistent Settings**: Chrome storage with validation
 
+## Product Constraints
+
+Decisions issued by Jacek. Changes to this extension — product or tests — must stay within these constraints. If a needed decision does not follow from them, flag it to Jacek instead of committing.
+
+- **`auto` means hands off.** Setting a value to `auto` hands control to the player; the resulting state is nondetermined from the extension's point of view (2026-12-25). For `auto` settings the extension must not touch the player's own storage at all: never delete values the user saved in the player's menu, never restore earlier settings, no snapshots or provenance machinery. Two changes that violated this — purging player storage entries on `auto` (`34027c7`) and provenance-based withdrawal/restore (`1f1d8bb`) — were reverted on 2026-12-25. Do not reintroduce them.
+- **E2E assertions cover constraints only.** An outcome that is merely an accident of a site's architecture under an `auto` setting (e.g. rendered alpha while opacity is `auto`) gets no assertion. For an actual non-`auto` setting, do verify that the site's architecture behaves as expected so our changes take effect (e.g. alpha assertions where opacity is explicitly set stay).
+
 ## Development Commands
 
 ### Build System
