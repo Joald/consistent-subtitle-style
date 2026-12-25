@@ -200,12 +200,6 @@ class SubtitleStylerApp {
       }
     }
 
-    // Mirror the full effective settings into any platform-owned persistence
-    // channel (e.g. Dropout's VHX localStorage keys), including purging
-    // entries for settings at 'auto' so a stale value can't resurface after
-    // a reload. Runs on init and on every settings change.
-    this.platformConfig.syncSettings?.(this.currentSettings);
-
     // Special handling for fontSize on CSS-only platforms:
     // CSS `font-size: 150%` is relative to the PARENT element's font-size, not
     // the element's own computed size. On platforms like Netflix that set absolute

@@ -83,14 +83,6 @@ export interface PlatformConfig {
   detectNativeCapabilities?(): boolean;
   getCurrentNativeSettings?(): Partial<StorageSettings> | null;
   applyNativeSetting?(setting: keyof StorageSettings, value: string): boolean;
-  /**
-   * Mirror the full effective settings into a platform-owned persistence
-   * channel (e.g. the player's own localStorage keys) — including REMOVING
-   * entries for settings at 'auto', so a stale value can't resurface after
-   * a reload. Called from applyStyles() on init and on every settings
-   * change. Implementations must be idempotent.
-   */
-  syncSettings?(settings: StorageSettings): void;
 }
 
 export type Platform =
