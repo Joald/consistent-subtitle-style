@@ -47,6 +47,33 @@ async function getCaptionStyles(page) {
 }
 
 
+/**
+ * Parse a computed CSS color into [r, g, b] channels (0-255), ignoring
+ * alpha. Handles rgb()/rgba() and color(srgb ...) serialisations.
+ */
+function colorChannels(color) {
+  if (!color) return null;
+  const srgb = color.match(/color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
+  if (srgb) return srgb.slice(1).map((v) => Math.round(parseFloat(v) * 255));
+  const rgb = color.match(/rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/);
+  if (rgb) return rgb.slice(1).map(Number);
+  return null;
+}
+
+/**
+ * Assert a computed color's RGB channels, ignoring alpha. Used where
+ * fontOpacity is 'auto': alpha is then the player's business, not a
+ * product constraint (see Product Constraints in AGENTS.md).
+ */
+function assertColorChannels(actual, expected, label) {
+  const channels = colorChannels(actual);
+  assert(
+    channels !== null && channels.every((v, i) => v === expected[i]),
+    label,
+    actual,
+  );
+}
+
 /** Reload the embed and wait until captions are visible again. */
 async function reloadEmbed(page) {
   await page.goto(EMBED_URL, { waitUntil: 'networkidle2', timeout: 30_000 });
@@ -149,11 +176,7 @@ async function run() {
     // Baseline styles
     const baseline = await getCaptionStyles(page);
     assert(baseline !== null, 'Caption container (.vp-captions) exists');
-    assert(
-      baseline?.color === 'rgb(255, 255, 255)',
-      'Default font color is white',
-      baseline?.color,
-    );
+    assertColorChannels(baseline?.color, [255, 255, 255], 'Default font color is white');
     assert(
       baseline?.fontFamily?.includes('Helvetica'),
       'Default font is Helvetica family',
@@ -167,11 +190,7 @@ async function run() {
     await sleep(3000);
 
     const afterColor = await getCaptionStyles(page);
-    assert(
-      afterColor?.color === 'rgb(255, 255, 0)',
-      'Font color changed to yellow',
-      afterColor?.color,
-    );
+    assertColorChannels(afterColor?.color, [255, 255, 0], 'Font color changed to yellow');
 
     // ── Live update: font family ─────────────────────────────────────────
     console.log('\n🔤  Live update — font family → monospaced-serif');
@@ -341,11 +360,7 @@ async function run() {
     await sleep(3000);
 
     const afterCombo = await getCaptionStyles(page);
-    assert(
-      afterCombo?.color === 'rgb(0, 255, 255)',
-      'Combined: font color is cyan',
-      afterCombo?.color,
-    );
+    assertColorChannels(afterCombo?.color, [0, 255, 255], 'Combined: font color is cyan');
     assert(
       afterCombo?.fontFamily?.includes('Comic Sans') || afterCombo?.fontFamily?.includes('fantasy'),
       'Combined: font family is casual',
@@ -366,11 +381,7 @@ async function run() {
     await sleep(3000);
 
     const hcStyles = await getCaptionStyles(page);
-    assert(
-      hcStyles?.color === 'rgb(255, 255, 255)',
-      'High Contrast preset: white font color',
-      hcStyles?.color,
-    );
+    assertColorChannels(hcStyles?.color, [255, 255, 255], 'High Contrast preset: white font color');
     assert(
       !hcStyles?.textShadow || hcStyles?.textShadow === 'none',
       'High Contrast preset: no text shadow',
@@ -400,10 +411,10 @@ async function run() {
     await sleep(3000);
 
     const globalRedStyles = await getCaptionStyles(page);
-    assert(
-      globalRedStyles?.color === 'rgb(255, 0, 0)',
-      'Per-site: global fontColor=red applied',
+    assertColorChannels(
       globalRedStyles?.color,
+      [255, 0, 0],
+      'Per-site: global fontColor=red applied',
     );
 
     // Set per-site override: fontColor=cyan for dropout
@@ -435,10 +446,10 @@ async function run() {
     }
 
     const siteCyanStyles = await getCaptionStyles(page);
-    assert(
-      siteCyanStyles?.color === 'rgb(0, 255, 255)',
-      'Per-site: dropout override fontColor=cyan applied',
+    assertColorChannels(
       siteCyanStyles?.color,
+      [0, 255, 255],
+      'Per-site: dropout override fontColor=cyan applied',
     );
 
     // Clear per-site, verify fallback to global red
@@ -457,10 +468,10 @@ async function run() {
     }
 
     const fallbackRedStyles = await getCaptionStyles(page);
-    assert(
-      fallbackRedStyles?.color === 'rgb(255, 0, 0)',
-      'Per-site: cleared → falls back to global fontColor=red',
+    assertColorChannels(
       fallbackRedStyles?.color,
+      [255, 0, 0],
+      'Per-site: cleared → falls back to global fontColor=red',
     );
 
     // ── Reset ────────────────────────────────────────────────────────────

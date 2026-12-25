@@ -2,6 +2,7 @@
 
 ## High Priority
 
+- [x] **Dropout E2E color assertions vs `auto` opacity (2026-12-25)** — Daily run 2026-12-16 failed on "Per-site: dropout override fontColor=cyan applied": expected `rgb(0, 255, 255)`, got `rgba(0, 255, 255, 0.5)` from a `fontOpacity: 50` mirrored into player storage by an earlier suite section. Per Jacek's product constraints (AGENTS.md): `auto` hands control to the player and the state is nondetermined, so alpha under `auto` opacity is an architecture accident, not a constraint — the extension must not purge or restore player storage (attempts `34027c7` and `1f1d8bb` reverted 2026-12-25). Fix is test-side: the 7 exact-`rgb()` color assertions with `fontOpacity: auto` now assert RGB channels only, ignoring alpha. Alpha assertions where opacity is explicitly set (font 50%, background 75%, window 50%) unchanged.
 - [x] **Nebula bg opacity/color broken (2026-09-24)** — Fixed: Nebula added a wrapper div to the subtitle DOM; text pill moved from 3rd to 4th nested div under `[data-subtitles-container]`. Selectors in `src/platforms/nebula.ts` shifted one `> div` deeper (subtitle/background → 4 levels, window → 3). Symptom signature: bg color/opacity broke while font color kept working (color inherits, background-color doesn't). New unit test locks the 4-level depth; e2e selectors + IMPLEMENTATION-MATRIX.md updated.
 - [x] **Dropout opacity bug** — fixed: opacity percentages (0–100) now converted to CSS alpha (0–1). Color+opacity always applied together so changing color preserves opacity. 17 new tests, 626 total. Commit: `6061e01`
 - [x] **Dropout: inline styles lost on new caption lines** — Fixed: MutationObserver on `.vp-captions` detects new `captionsLine`/`captionsWindow` DOM elements (created on subtitle cue change) and re-applies inline styles from `currentValues`. Tracks observed container; reconnects if container changes (player re-render). Debounced (50ms). 7 new tests, 762 total. Commit: `98785b1`
@@ -343,7 +344,7 @@
   commit 055279f co zielony run z 2026-12-13 — więc nie regresja kodu,
   tylko stan playera na runnerze.
 - Signature: player zamontowany, przycisk CC istnieje, ale jeden klik
-  + fixed sleep(2000) zostawił aria-pressed=false; potem
+  i fixed sleep(2000) zostawiły aria-pressed=false; potem
   `player.getSubtitlesUserSettings()` zwrócił null (brak aktywnego
   tracka napisów) i suite crashował na `settings.windowColor`
   (TypeError), więc sekcje windowOpacity / textOpacity / combined /
