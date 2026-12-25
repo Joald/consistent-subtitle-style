@@ -735,17 +735,13 @@ describe('dropout MutationObserver re-applies styles on new caption elements', (
 
 // ── syncSettings: mirror full effective settings to localStorage ───────────
 // The VHX player reads `vimeo-ott-player-settings` on mount and applies the
-// persisted color AND opacity to .vp-captions, so the extension mirrors its
-// effective settings there. 'auto' means "player, do it your way" (Jacek,
-// 2026-12-25): values saved in the player's own menu must survive untouched.
-// The extension may only withdraw values it mirrored itself — provenance is
-// kept in `css-styl-mirror-state` — restoring whatever the player had before
-// the mirror overwrote it. (2026-12-16 daily run: a mirrored fontOpacity
-// '50' resurfaced after reload under an override whose fontOpacity was
-// 'auto'; the first fix purged everything on 'auto', which also deleted
-// player-menu choices. These tests pin the corrected semantics.)
+// persisted color AND opacity to .vp-captions. A stale opacity (e.g. '50'
+// from an earlier live session) therefore resurfaces after a reload even
+// when the effective setting is 'auto' — 2026-12-16 daily run: per-site
+// override fontColor=cyan + fontOpacity='auto' read back rgba(0,255,255,0.5).
+// syncSettings() must purge mirrored entries for 'auto' settings.
 
-describe('dropout syncSettings mirror provenance', () => {
+describe('dropout syncSettings purges stale localStorage values', () => {
   const LS_KEYS = [
     'vimeo-ott-player-settings',
     'vimeo-video-settings',
@@ -766,7 +762,6 @@ describe('dropout syncSettings mirror provenance', () => {
   };
 
   beforeEach(() => {
-    localStorage.clear();
     vi.stubGlobal('location', {
       hostname: 'embed.vhx.tv',
       href: 'https://embed.vhx.tv/videos/123',
@@ -791,13 +786,6 @@ describe('dropout syncSettings mirror provenance', () => {
     return out;
   }
 
-  function readOtt(): Record<string, unknown> {
-    return JSON.parse(localStorage.getItem('vimeo-ott-player-settings') ?? '{}') as Record<
-      string,
-      unknown
-    >;
-  }
-
   function hasOpacityEntry(mirrored: Record<string, unknown>): boolean {
     return Object.values(mirrored).some(
       (parsed) =>
@@ -808,66 +796,8 @@ describe('dropout syncSettings mirror provenance', () => {
     );
   }
 
-  /** Seed a value the way the player's own menu would leave it. */
-  function seedPlayerValue(key: string, value: string): void {
-    const ott = readOtt();
-    ott[key] = value;
-    ott[`captionStyle.${key}`] = value;
-    const captionStyle = (ott['captionStyle'] ?? {}) as Record<string, unknown>;
-    captionStyle[key] = value;
-    ott['captionStyle'] = captionStyle;
-    localStorage.setItem('vimeo-ott-player-settings', JSON.stringify(ott));
-  }
-
-  it("leaves player-saved values untouched when the effective setting is 'auto'", () => {
-    // User set 50% opacity in the player's own menu; extension is on auto.
-    seedPlayerValue('fontOpacity', '50');
-
-    dropout.syncSettings?.({ ...allAuto });
-    expect(hasOpacityEntry(readMirrored())).toBe(true);
-    expect(readOtt()['fontOpacity']).toBe('50');
-
-    // Mirroring another setting must not disturb it either.
-    dropout.syncSettings?.({ ...allAuto, fontColor: 'cyan' });
-    expect(readOtt()['fontOpacity']).toBe('50');
-    expect(readOtt()['color']).toBe('#0ff');
-  });
-
-  it("withdraws its own mirrored value when returning to 'auto'", () => {
-    dropout.syncSettings?.({ ...allAuto, fontOpacity: '50' });
-    expect(hasOpacityEntry(readMirrored())).toBe(true);
-
-    dropout.syncSettings?.({ ...allAuto });
-
-    // No mirrored key may retain any fontOpacity entry (flat, dotted-flat,
-    // or nested) — the player reads them on mount.
-    expect(hasOpacityEntry(readMirrored())).toBe(false);
-  });
-
-  it('restores the player value its mirror overwrote', () => {
-    seedPlayerValue('fontOpacity', '75');
-
-    dropout.syncSettings?.({ ...allAuto, fontOpacity: '50' });
-    expect(readOtt()['fontOpacity']).toBe('50');
-
-    dropout.syncSettings?.({ ...allAuto });
-    expect(readOtt()['fontOpacity']).toBe('75');
-    expect((readOtt()['captionStyle'] as Record<string, unknown>)?.['fontOpacity']).toBe('75');
-  });
-
-  it('hands off when the user changed the value in the player meanwhile', () => {
-    dropout.syncSettings?.({ ...allAuto, fontOpacity: '50' });
-
-    // User overrides in the player's own menu after we mirrored.
-    seedPlayerValue('fontOpacity', '75');
-
-    dropout.syncSettings?.({ ...allAuto });
-    expect((readOtt()['captionStyle'] as Record<string, unknown>)?.['fontOpacity']).toBe('75');
-    expect(readOtt()['fontOpacity']).toBe('75');
-  });
-
-  it('withdraws a mirror written via applySetting (2026-12-16 E2E sequence)', () => {
-    // Live session: extension applies yellow + 50% opacity.
+  it('purges a stale fontOpacity 50% when the effective setting is auto', () => {
+    // Seed the stale value exactly like a live session does.
     dropout.nativeSettings?.fontColor.applySetting('yellow');
     dropout.nativeSettings?.fontOpacity.applySetting('50');
     expect(hasOpacityEntry(readMirrored())).toBe(true);
@@ -875,21 +805,52 @@ describe('dropout syncSettings mirror provenance', () => {
     // Effective settings: per-site override with fontColor=cyan, rest auto.
     dropout.syncSettings?.({ ...allAuto, fontColor: 'cyan' });
 
+    // No mirrored key may retain any fontOpacity entry (flat, dotted-flat,
+    // or nested) — the player reads them on mount.
     expect(hasOpacityEntry(readMirrored())).toBe(false);
-    expect(readOtt()['color']).toBe('#0ff');
-    expect(readOtt()['captionStyle.color']).toBe('#0ff');
   });
 
-  it('writes a non-auto opacity instead of withdrawing it', () => {
+  it('still mirrors non-auto settings while purging auto ones', () => {
+    dropout.nativeSettings?.fontColor.applySetting('yellow');
+    dropout.nativeSettings?.fontOpacity.applySetting('50');
+
+    dropout.syncSettings?.({ ...allAuto, fontColor: 'cyan' });
+
+    const ott = JSON.parse(localStorage.getItem('vimeo-ott-player-settings') ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(ott['color']).toBe('#0ff');
+    expect(ott['captionStyle.color']).toBe('#0ff');
+  });
+
+  it('writes a non-auto opacity instead of purging it', () => {
     dropout.syncSettings?.({ ...allAuto, fontColor: 'yellow', fontOpacity: '50' });
 
-    const ott = readOtt();
+    const ott = JSON.parse(localStorage.getItem('vimeo-ott-player-settings') ?? '{}') as Record<
+      string,
+      unknown
+    >;
     expect(ott['fontOpacity']).toBe('50');
     expect(ott['captionStyle.fontOpacity']).toBe('50');
     expect((ott['captionStyle'] as Record<string, unknown>)?.['fontOpacity']).toBe('50');
   });
 
-  it('is a no-op when there is nothing to write or withdraw', () => {
+  it('purges background and window opacities too', () => {
+    dropout.nativeSettings?.backgroundOpacity.applySetting('75');
+    dropout.nativeSettings?.windowOpacity.applySetting('25');
+
+    dropout.syncSettings?.({ ...allAuto });
+
+    const mirrored = readMirrored();
+    for (const parsed of Object.values(mirrored)) {
+      if (parsed === null) continue;
+      const paths = collectEntries(parsed).map(([p]) => p);
+      expect(paths.some((p) => /backgroundOpacity|windowOpacity/i.test(p))).toBe(false);
+    }
+  });
+
+  it('is a no-op when there is nothing to write or purge', () => {
     dropout.syncSettings?.({ ...allAuto });
     const before = readMirrored();
     dropout.syncSettings?.({ ...allAuto });

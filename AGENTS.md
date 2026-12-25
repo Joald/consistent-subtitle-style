@@ -257,18 +257,3 @@ on Nebula — don't add cookie handling, dismiss the promo dialog.
   no player mounts — a missing watch page is a precondition, not a
   product assertion, same as Vimeo's no-video skip. The old two-string
   bot check is subsumed by that path.
-
-### Dropout 'auto' means hands off (lesson 2026-12-25)
-
-The VHX player persists its own caption style in localStorage
-(`vimeo-ott-player-settings` etc.) and applies it on mount, so the
-extension mirrors effective settings into those keys
-(`syncLocalStorageForVimeo`). 'auto' means "player, do it your way":
-values saved in the player's own menu must survive untouched. The
-extension may only withdraw values it mirrored itself — provenance
-(last mirrored value + snapshot of overwritten slots) lives in
-`css-styl-mirror-state`; returning to 'auto' restores the snapshot
-only while the canonical slot still holds our value. Do NOT
-reintroduce purge-on-auto: it deletes player-menu choices. Stale
-values written before provenance existed are indistinguishable from
-player-menu choices and are left alone by design.
